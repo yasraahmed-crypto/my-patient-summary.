@@ -40,6 +40,8 @@
       .result-value { overflow-wrap: anywhere; }
     }
   </style>
+<script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
+<style>button,textarea{font:inherit} button{padding:.65rem 1rem;cursor:pointer} textarea{width:100%;min-height:6rem} #qr{margin-top:1rem;overflow:auto}</style>
 </head>
 <body>
   <main>
@@ -81,7 +83,7 @@
           <li><span>LDL</span><span class="result-value"><span id="ldl">Not recorded</span><span id="ldl-date" class="result-date"></span></span></li>
         </ul>
       </section>
-      <p class="footer"><a href="./" id="sign-out">Sign out</a></p>
+      <section class="panel"><h2>Medical conditions</h2><ul id="problems"><li>Loading…</li></ul></section><section class="panel"><h2>Allergies</h2><ul id="allergies"><li>Loading…</li></ul></section><section class="panel"><h2>Medications</h2><ul id="medications"><li>Loading…</li></ul></section><section class="panel"><h2>Immunizations</h2><ul id="immunizations"><li>Loading…</li></ul></section><section class="panel"><h2>SMART Health Link</h2><p>Sandbox demonstration only. Share synthetic data only. Anyone with the link can decrypt the summary.</p><button id="share" disabled>Create health link</button><p id="share-status" role="status"></p><textarea id="share-link" hidden readonly aria-label="Health link"></textarea><div id="qr"></div></section><p class="footer"><a href="./" id="sign-out">Sign out</a></p>
     </div>
   </main>
   <script>
@@ -102,7 +104,7 @@
             showResultsError();
             return;
           }
-          return loadObservations(client, patientId);
+          return Promise.all([loadObservations(client, patientId), loadSummary(client, patient)]);
         });
       })
       .catch(function (error) {
@@ -198,7 +200,7 @@
         return "Not recorded";
       }
       var unit = quantity.unit || quantity.code || "";
-      return String(quantity.value) + (unit ? " " + unit : "");
+      return String(Number(quantity.value.toFixed(1))) + (unit ? " " + unit : "");
     }
 
     // Read a result's effectiveDateTime or issued and format its calendar date.
@@ -261,18 +263,7 @@
       if (usablePanel) {
         setResult("blood-pressure", panelPressure(usablePanel), usablePanel);
       } else {
-        var systolic = latestForCode(observations, "8480-6");
-        var diastolic = latestForCode(observations, "8462-4");
-        if (systolic && diastolic && Number.isFinite(systolic.valueQuantity && systolic.valueQuantity.value) &&
-            Number.isFinite(diastolic.valueQuantity && diastolic.valueQuantity.value)) {
-          var unit = systolic.valueQuantity.unit || systolic.valueQuantity.code ||
-            diastolic.valueQuantity.unit || diastolic.valueQuantity.code || "";
-          setResult("blood-pressure",
-            systolic.valueQuantity.value + "/" + diastolic.valueQuantity.value + (unit ? " " + unit : ""),
-            resultTime(systolic) >= resultTime(diastolic) ? systolic : diastolic);
-        } else {
-          setResult("blood-pressure", "", null);
-        }
+        setResult("blood-pressure", "", null);
       }
       resultsStatus.hidden = observations.length > 0;
       if (!observations.length) {
@@ -315,6 +306,176 @@
           (today.getMonth() + 1 === parts[1] && today.getDate() < parts[2])) { age--; }
       return age >= 0 ? age + " years" : "Not recorded";
     }
+
+    var summary = null;
+    async function searchAll(client,type,id) {
+      var next = type + "?patient=" + encodeURIComponent(id) + "&_count=100", seen = new Set(), rows=[];
+      while(next) {
+        if(seen.has(next)) throw new Error("Repeated page"); seen.add(next);
+        var b=await client.request(next); if(!b || b.resourceType!=="Bundle") throw new Error("Invalid response");
+        rows.push(...(b.entry||[]).map(e=>e.resource).filter(r=>r && r.resourceType===type));
+        next=(b.link||[]).find(l=>l.relation==="next")?.url || null;
+      } return rows;
+    }
+    async function loadSummary(client,patient) {
+      var specs=[["problems","Condition",r=>codeText(r.code)],["allergies","AllergyIntolerance",r=>codeText(r.code)],["medications","MedicationRequest",medicationName],["immunizations","Immunization",r=>codeText(r.vaccineCode)],["results","Observation",null]];
+      var data={patient:patient}; var ok=true;
+      await Promise.all(specs.map(async ([id,type,label])=>{
+        var list=label?document.getElementById(id):null;
+        try { data[id]=await searchAll(client,type,patient.id); if(list){list.textContent=""; (data[id].length?data[id].map(r=>label(r)||"Unnamed"): ["None returned"]).forEach(v=>{var li=document.createElement("li");li.textContent=v;list.appendChild(li);});} }
+        catch(e){ok=false;if(list)list.textContent="Could not load this section.";}
+      }));
+      if(ok){summary=data;document.getElementById("share").disabled=false;}else document.getElementById("share-status").textContent="Sharing unavailable because some records could not be loaded.";
+    }
+    document.getElementById("share").addEventListener("click",async function(){
+      if(!summary || !confirm("Confirm this is synthetic sandbox data and you want to upload an encrypted copy to the public demo service."))return;
+      this.disabled=true;try{await createHealthLink(summary);}catch(e){document.getElementById("share-status").textContent=e.message||String(e);}finally{this.disabled=false;}
+    });
+    async function createHealthLink(data) {
+      var status = document.getElementById("share-status");
+      status.textContent = "Encrypting the summary…";
+      var jose = await import("https://cdn.jsdelivr.net/npm/jose@4.15.5/+esm");
+      var bundle = ipsBundle(structuredClone(data));
+      var keyBytes = crypto.getRandomValues(new Uint8Array(32));
+      var key = base64url(keyBytes);
+      var token = await new jose.CompactEncrypt(new TextEncoder().encode(JSON.stringify(bundle)))
+        .setProtectedHeader({ alg: "dir", enc: "A256GCM", cty: "application/fhir+json" })
+        .encrypt(keyBytes);
+
+      status.textContent = "Hosting the encrypted file…";
+      var created = await fetch("https://api.vaxx.link/api/shl", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}"
+      });
+      if (!created.ok) throw new Error("Could not create a health link (" + created.status + ").");
+      var shl = await created.json();
+      var uploaded = await fetch("https://api.vaxx.link/api/shl/" + encodeURIComponent(shl.id) + "/file", {
+        method: "POST",
+        headers: {
+          "content-type": "application/fhir+json",
+          authorization: "Bearer " + shl.managementToken
+        },
+        body: token
+      });
+      if (!uploaded.ok) throw new Error("Could not host the encrypted summary (" + uploaded.status + ").");
+
+      var payload = {
+        url: "https://api.vaxx.link/api/shl/" + shl.id,
+        key: key,
+        label: "Demo patient summary"
+      };
+      var shlink = "shlink:/" + base64url(JSON.stringify(payload));
+      var viewer = "https://viewer.tcpdev.org/shlink.html#" + shlink;
+
+      var box = document.getElementById("share-link");
+      box.hidden = false;
+      box.value = viewer;
+      await drawQr(viewer);
+      status.textContent = "Scan this code, or copy the link.";
+    }
+
+    function drawQr(text) {
+      var holder = document.getElementById("qr");
+      holder.style.display = "block";
+      holder.textContent = "";
+      new QRCode(holder, {
+        text: text,
+        width: 240,
+        height: 240,
+        correctLevel: QRCode.CorrectLevel.L
+      });
+    }
+
+    function ipsBundle(data) {
+      var patient = data.patient;
+      var entries = [entry(patient)];
+      var problems = data.problems.map(entry);
+      var allergies = data.allergies.map(entry);
+      var medications = data.medications.map(entry);
+      var immunizations = data.immunizations.map(entry);
+      var results = data.results.map(entry);
+      entries = entries.concat(problems, allergies, medications, immunizations, results);
+
+      var composition = {
+        resourceType: "Composition",
+        status: "final",
+        type: loinc("60591-5", "Patient summary Document"),
+        subject: { reference: entries[0].fullUrl },
+        date: new Date().toISOString(),
+        title: "Demo patient summary",
+        author: [{ display: "SMART Patient App" }],
+        section: [
+          section("Problems", "11450-4", problems),
+          section("Allergies and intolerances", "48765-2", allergies),
+          section("Medications", "10160-0", medications),
+          section("Immunizations", "11369-6", immunizations),
+          section("Results", "30954-2", results)
+        ]
+      };
+      var refs = new Map(entries.map(e => [e.resource.resourceType + "/" + e.resource.id, e.fullUrl]));
+      function rewrite(obj) { if (!obj || typeof obj !== "object") return; if (typeof obj.reference === "string") { var parts = obj.reference.split("/"); var ref = refs.get(parts.slice(-2).join("/")); if (ref) obj.reference = ref; } Object.values(obj).forEach(rewrite); }
+      entries.forEach(e => rewrite(e.resource));
+      entries.unshift(entry(composition));
+
+      return {
+        resourceType: "Bundle",
+        type: "document",
+        identifier: {system: "urn:ietf:rfc:3986", value: "urn:uuid:" + crypto.randomUUID()},
+        timestamp: new Date().toISOString(),
+        entry: entries
+      };
+    }
+
+    function entry(resource) {
+      return { fullUrl: "urn:uuid:" + crypto.randomUUID(), resource: resource };
+    }
+
+    function section(title, code, entries) {
+      var section = { title: title, code: loinc(code, title) };
+      if (entries.length) {
+        section.entry = entries.map(function (item) { return { reference: item.fullUrl }; });
+      } else {
+        section.emptyReason = { text: "No information available" };
+      }
+      return section;
+    }
+
+    function loinc(code, display) {
+      return { coding: [{ system: "http://loinc.org", code: code, display: display }] };
+    }
+
+    function codeText(codeable) {
+      if (!codeable) return "";
+      if (codeable.text) return codeable.text;
+      var coding = (codeable.coding || [])[0];
+      return (coding && (coding.display || coding.code)) || "";
+    }
+
+    function medicationName(resource) {
+      return codeText(resource.medicationCodeableConcept)
+        || (resource.medicationReference && resource.medicationReference.display)
+        || "Medication";
+    }
+
+    function resultLine(resource) {
+      var name = codeText(resource.code) || "Result";
+      var quantity = resource.valueQuantity;
+      if (quantity && quantity.value != null) {
+        return name + ": " + quantity.value + (quantity.unit ? " " + quantity.unit : "");
+      }
+      if (resource.valueString) return name + ": " + resource.valueString;
+      return name;
+    }
+
+    function base64url(value) {
+      var bytes = typeof value === "string" ? new TextEncoder().encode(value) : value;
+      var binary = "";
+      bytes.forEach(function (byte) { binary += String.fromCharCode(byte); });
+      return btoa(binary).replace(/=+$/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+    }
+
+
   </script>
 </body>
 </html>
