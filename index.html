@@ -145,7 +145,7 @@
     // Read only Observation resources for the authorized patient and requested LOINC codes.
     // The student should see four recent-result rows, or an empty state when none match.
     async function loadObservations(client, patientId) {
-      var codes = ["8302-2", "85354-9", "8480-6", "8462-4", "2085-9", "13457-7"];
+      var codes = ["8302-2", "85354-9", "8480-6", "8462-4", "2085-9", "13457-7", "18262-6", "2089-1"];
       try {
         var search = new URLSearchParams({
           patient: patientId,
@@ -252,7 +252,9 @@
     function showObservations(observations) {
       var height = latestForCode(observations, "8302-2");
       var hdl = latestForCode(observations, "2085-9");
-      var ldl = latestForCode(observations, "13457-7");
+      var ldl = latestForCode(observations, "13457-7") ||
+          latestForCode(observations, "18262-6") ||
+          latestForCode(observations, "2089-1");
       setResult("height", height ? quantityText(height.valueQuantity) : "", height);
       setResult("hdl", hdl ? quantityText(hdl.valueQuantity) : "", hdl);
       setResult("ldl", ldl ? quantityText(ldl.valueQuantity) : "", ldl);
@@ -263,8 +265,20 @@
       if (usablePanel) {
         setResult("blood-pressure", panelPressure(usablePanel), usablePanel);
       } else {
-        setResult("blood-pressure", "", null);
-      }
+  var sys = latestForCode(observations, "8480-6");
+  var dia = latestForCode(observations, "8462-4");
+
+  if (sys && dia && sys.valueQuantity &&
+      dia.valueQuantity && resultTime(sys) &&
+      resultTime(sys) === resultTime(dia)) {
+    setResult("blood-pressure",
+      Math.round(sys.valueQuantity.value) + "/" +
+      Math.round(dia.valueQuantity.value) + " mmHg",
+      sys);
+  } else {
+    setResult("blood-pressure", "", null);
+  }
+}
       resultsStatus.hidden = observations.length > 0;
       if (!observations.length) {
         resultsStatus.textContent = "This sandbox patient has no matching observations.";
